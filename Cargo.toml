@@ -1,0 +1,12 @@
+[package]
+name = "yss"
+version = "0.1.0"
+edition = "2024"
+authors = ["Yoon-Ki Hong"]
+
+[lib]
+path = "yss.rs"
+
+[dependencies]
+cortex-m = { version = "0.7", features = ["critical-section-single-core"] }
+cortex-m-rt = "0.7.7"

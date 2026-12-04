@@ -1,0 +1,39 @@
+name: Rustdoc GitHub Pages
+
+on:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: pages
+  cancel-in-progress: true
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain and Cortex-M target
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: thumbv8m.base-none-eabi
+
+      - name: Generate rustdoc documentation
+        run: cargo doc --no-deps --target thumbv8m.base-none-eabi
+
+      - name: Create root redirect page
+        run: |
+          echo '<meta http-equiv="refresh" content="0; url=yss/index.html">' > target/thumbv8m.base-none-eabi/doc/index.html
+
+      - name: Deploy to GitHub Pages
+        uses: peaceiris/actions-gh-pages@v4
+        with:
+          github_token: ${{ secrets.GITHUB_TOKEN }}
+          publish_dir: ./target/thumbv8m.base-none-eabi/doc
