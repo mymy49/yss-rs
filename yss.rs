@@ -60,7 +60,7 @@ mod heap;
 mod schedule;
 
 /// Re-exported public scheduler handle and thread creation types.
-pub use schedule::{EntryFn, InitialRegs, Thread, ThreadError, ThreadId};
+pub use schedule::{EntryFn, InitialRegs, ProtectGuard, RemoveError, Thread, ThreadError, ThreadId};
 
 unsafe extern "C"
 {

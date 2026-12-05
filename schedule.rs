@@ -13,7 +13,7 @@
 //!
 //! - Author: Yoon-Ki Hong
 
-use alloc::alloc::{Layout, alloc};
+use alloc::alloc::{Layout, alloc, dealloc};
 use core::arch::naked_asm;
 use core::cell::UnsafeCell;
 use core::ffi::c_void;
@@ -218,6 +218,9 @@ pub struct SchedulerState
 	pub last_thread_num: [ThreadId; YSS_CORE_COUNT],
 	/// Currently executing thread ID per core.
 	pub current_thread_num: [ThreadId; YSS_CORE_COUNT],
+	/// Deferred stack `(ptr, size)` of a thread currently terminating on each core.
+	/// Freed inside `yss_switch_context` once the core has switched onto MSP.
+	pub terminating_stack: [Option<(*mut usize, usize)>; YSS_CORE_COUNT],
 }
 
 impl SchedulerState
@@ -238,6 +241,7 @@ impl SchedulerState
 			activated_thread_list: init_core_indices::<YSS_MAX_THREAD>(),
 			last_thread_num: [0; YSS_CORE_COUNT],
 			current_thread_num: init_core_indices::<YSS_CORE_COUNT>(),
+			terminating_stack: [None; YSS_CORE_COUNT],
 		}
 	}
 
@@ -264,10 +268,160 @@ impl SchedulerState
 		}
 	}
 
+	/// Removes a thread ID from the activated runnable thread list.
+	///
+	/// Compacts `activated_thread_list` by shifting subsequent entries down and
+	/// updates each moved task's `index_number` to keep O(1) lookup valid.
+	///
+	/// # Arguments
+	///
+	/// * `id` - Scheduler thread ID to remove from the runnable list.
+	#[inline]
+	fn remove_from_activated_thread_list(&mut self, id: ThreadId)
+	{
+		let idx = id as usize;
+		if self.thread_list[idx].able
+		{
+			self.activated_thread_count -= 1;
+			let active_cnt = self.activated_thread_count as usize;
+			let pos = self.thread_list[idx].index_number as usize;
+
+			for i in pos..active_cnt
+			{
+				let moved_id = self.activated_thread_list[i + 1];
+				self.activated_thread_list[i] = moved_id;
+				self.thread_list[moved_id as usize].index_number = i as ThreadId;
+			}
+			self.thread_list[idx].able = false;
+		}
+	}
+
+	/// Attempts to remove a thread slot inside a critical section.
+	///
+	/// Returns [`RemoveAction::WaitAndYield`] if the target thread currently has a
+	/// non-zero protection count (`lock_cnt > 0`), allowing the caller to yield
+	/// outside the critical section before retrying.
+	///
+	/// # Arguments
+	///
+	/// * `id` - Scheduler thread ID to remove.
+	///
+	/// # Returns
+	///
+	/// A [`RemoveAction`] indicating whether removal completed, must wait, or failed.
+	///
+	/// # Notes
+	///
+	/// - Author: Yoon-Ki Hong
+	fn try_remove_thread(&mut self, id: ThreadId) -> RemoveAction
+	{
+		// 1. Validate thread ID range and allocation status.
+		if id <= 0 || (id as usize) >= YSS_MAX_THREAD
+		{
+			return RemoveAction::Error(RemoveError::InvalidThread);
+		}
+		if !self.thread_list[id as usize].allocated
+		{
+			return RemoveAction::Error(RemoveError::InvalidThread);
+		}
+
+		// 2. Reject removal of any thread currently executing on any core.
+		if self.current_thread_num.contains(&id)
+		{
+			return RemoveAction::Error(RemoveError::CannotRemoveRunning);
+		}
+
+		// 3. Defer removal if the thread is currently protected (lock_cnt > 0).
+		if self.thread_list[id as usize].lock_cnt > 0
+		{
+			return RemoveAction::WaitAndYield;
+		}
+
+		// 4. Remove the thread from the active runnable list.
+		self.remove_from_activated_thread_list(id);
+
+		// 5. Purge any pending signal entry for this thread to prevent PendSV UAF.
+		let pending_cnt = self.pending_signal_thread_count as usize;
+		if let Some(pos) = (0..pending_cnt).find(|&i| self.pending_signal_thread_list[i] == id)
+		{
+			for j in pos..(pending_cnt - 1)
+			{
+				self.pending_signal_thread_list[j] = self.pending_signal_thread_list[j + 1];
+			}
+			self.pending_signal_thread_count -= 1;
+			self.pending_signal_thread_list[self.pending_signal_thread_count as usize] = 0;
+		}
+
+		// 6. Extract stack allocation metadata and reset the task descriptor.
+		let task = &mut self.thread_list[id as usize];
+		let stack_to_free = if !task.malloc.is_null() && task.size > 0
+		{
+			Some((task.malloc, task.size))
+		}
+		else
+		{
+			None
+		};
+
+		*task = Task::EMPTY;
+		task.signal_lock = true;
+		self.num_of_thread -= 1;
+
+		RemoveAction::Removed(stack_to_free)
+	}
+
+	/// Marks the currently executing thread on `cid` as terminated and defers stack deallocation.
+	///
+	/// Removes the thread from `activated_thread_list`, purges any pending signal entry,
+	/// records its stack `(ptr, size)` in `terminating_stack[cid]`, and resets the task slot.
+	/// The stack remains allocated until [`SchedulerState::switch_context`] runs on MSP,
+	/// preventing multi-core Use-After-Free during the PendSV transition.
+	///
+	/// # Arguments
+	///
+	/// * `cid` - Core ID of the terminating thread.
+	///
+	/// # Notes
+	///
+	/// - Author: Yoon-Ki Hong
+	fn terminate_current_thread(&mut self, cid: usize)
+	{
+		let id = self.current_thread_num[cid];
+		let idx = id as usize;
+
+		// 1. Remove from active scheduling list.
+		self.remove_from_activated_thread_list(id);
+
+		// 2. Purge any pending signal entry for this thread.
+		let pending_cnt = self.pending_signal_thread_count as usize;
+		if let Some(pos) = (0..pending_cnt).find(|&i| self.pending_signal_thread_list[i] == id)
+		{
+			for j in pos..(pending_cnt - 1)
+			{
+				self.pending_signal_thread_list[j] = self.pending_signal_thread_list[j + 1];
+			}
+			self.pending_signal_thread_count -= 1;
+			self.pending_signal_thread_list[self.pending_signal_thread_count as usize] = 0;
+		}
+
+		// 3. Defer stack deallocation until PendSV transitions this core onto MSP.
+		let task = &mut self.thread_list[idx];
+		if !task.malloc.is_null() && task.size > 0
+		{
+			self.terminating_stack[cid] = Some((task.malloc, task.size));
+		}
+
+		// 4. Reset task descriptor and decrement active thread count.
+		*task = Task::EMPTY;
+		task.signal_lock = true;
+		self.num_of_thread -= 1;
+	}
+
 	/// Saves the interrupted thread's stack pointer and selects the next runnable thread.
 	///
 	/// Dispatches pending signal/trigger threads with highest priority; otherwise
-	/// advances the round-robin index across `activated_thread_list`.
+	/// advances the round-robin index across `activated_thread_list`. Also extracts
+	/// any deferred `terminating_stack[cid]` so the caller can deallocate it safely on MSP.
 	///
 	/// # Arguments
 	///
@@ -276,17 +430,22 @@ impl SchedulerState
 	///
 	/// # Returns
 	///
-	/// Saved stack pointer of the next thread to resume.
+	/// A tuple `(next_sp, stack_to_free)` containing the next thread's saved stack pointer
+	/// and an optional `(ptr, size)` stack buffer to deallocate.
 	///
 	/// # Notes
 	///
 	/// - Author: Yoon-Ki Hong
 	#[inline]
-	fn switch_context(&mut self, cid: usize, current_sp: usize) -> usize
+	fn switch_context(&mut self, cid: usize, current_sp: usize) -> (usize, Option<(*mut usize, usize)>)
 	{
-		// 1. Save the updated stack pointer of the interrupted thread and record last thread ID.
+		// 1. Check for a terminating thread on this core; only save SP if still active.
+		let stack_to_free = self.terminating_stack[cid].take();
 		let cur_id = self.current_thread_num[cid] as usize;
-		self.thread_list[cur_id].sp = current_sp as *mut usize;
+		if stack_to_free.is_none()
+		{
+			self.thread_list[cur_id].sp = current_sp as *mut usize;
+		}
 		self.last_thread_num[cid] = self.current_thread_num[cid];
 
 		// 2. Select the next runnable thread based on priority.
@@ -340,8 +499,8 @@ impl SchedulerState
 			id as usize
 		};
 
-		// 3. Return the next thread's saved stack pointer.
-		self.thread_list[next_id].sp as usize
+		// 3. Return the next thread's saved stack pointer and any deferred stack to free.
+		(self.thread_list[next_id].sp as usize, stack_to_free)
 	}
 }
 
@@ -454,6 +613,65 @@ struct InitialStackFrame
 	xpsr: usize,
 }
 
+/// Error returned when removing a thread fails.
+///
+/// # Notes
+///
+/// - Author: Yoon-Ki Hong
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum RemoveError
+{
+	/// Thread ID is out of range, reserved, or already unallocated.
+	InvalidThread,
+	/// Target thread is currently executing on a core and cannot be removed via `remove()`.
+	CannotRemoveRunning,
+}
+
+/// Internal result of a single critical-section thread removal attempt.
+enum RemoveAction
+{
+	/// Target thread has `lock_cnt > 0`; release critical section, yield, and retry.
+	WaitAndYield,
+	/// Target thread was removed; carries optional `(stack_ptr, stack_size)` to deallocate.
+	Removed(Option<(*mut usize, usize)>),
+	/// Removal rejected with an error.
+	Error(RemoveError),
+}
+
+/// RAII guard that automatically calls [`Thread::unprotect`] when dropped.
+///
+/// Created by [`Thread::protect_guard`]. Ensures that nested protection counts
+/// are always released even on early returns or error paths.
+///
+/// # Examples
+///
+/// ```no_run
+/// use yss::Thread;
+///
+/// {
+///     let _guard = Thread::protect_guard();
+///     // Protected from Thread::remove() while `_guard` is in scope.
+/// }
+/// ```
+///
+/// # Notes
+///
+/// - Author: Yoon-Ki Hong
+pub struct ProtectGuard
+{
+	// Prevents direct external construction and sending across threads.
+	_not_send: core::marker::PhantomData<*const ()>,
+}
+
+impl Drop for ProtectGuard
+{
+	#[inline]
+	fn drop(&mut self)
+	{
+		Thread::unprotect();
+	}
+}
+
 /// Handle representing a scheduled thread managed by the YSS kernel.
 ///
 /// Wraps a [`ThreadId`] in a distinct handle type so thread operations are
@@ -471,23 +689,132 @@ struct InitialStackFrame
 ///     loop {}
 /// }
 ///
-/// let _t = Thread::add(thread_worker, ptr::null_mut(), 512, false)
+/// let t = Thread::add(thread_worker, ptr::null_mut(), 512, false)
 ///     .expect("Failed to create thread");
+/// let _ = t.remove();
 /// ```
 ///
 /// # Notes
 ///
 /// - Author: Yoon-Ki Hong
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq)]
 pub struct Thread(ThreadId);
 
 impl Thread
 {
 	/// Returns the underlying scheduler thread ID.
 	#[inline]
-	pub const fn id(self) -> ThreadId
+	pub const fn id(&self) -> ThreadId
 	{
 		self.0
+	}
+
+	/// Returns the thread ID of the thread currently executing on this core.
+	///
+	/// # Returns
+	///
+	/// The [`ThreadId`] of the currently running thread.
+	///
+	/// # Notes
+	///
+	/// - Author: Yoon-Ki Hong
+	#[inline]
+	pub fn current_id() -> ThreadId
+	{
+		let cid = 0;
+		SCHEDULER.with(|sched| sched.current_thread_num[cid])
+	}
+
+	/// Voluntarily yields the CPU to allow another runnable thread to execute.
+	///
+	/// Pends the PendSV exception and executes memory/instruction synchronization
+	/// barriers so the context switch takes effect immediately when interrupts are enabled.
+	///
+	/// # Notes
+	///
+	/// - Uses the Rust raw identifier `r#yield` to preserve the original C++ `yield()` name.
+	/// - Call as `Thread::r#yield()` from Rust code.
+	/// - Author: Yoon-Ki Hong
+	#[inline]
+	pub fn r#yield()
+	{
+		cortex_m::peripheral::SCB::set_pendsv();
+		cortex_m::asm::dsb();
+		cortex_m::asm::isb();
+	}
+
+	/// Increments the protection count (`lock_cnt`) of the currently running thread.
+	///
+	/// While `lock_cnt` is greater than zero, any external [`Thread::remove`] call
+	/// targeting this thread waits until protection is fully released.
+	///
+	/// # Notes
+	///
+	/// - Must be paired with [`Thread::unprotect`]. Prefer [`Thread::protect_guard`]
+	///   to release protection automatically when leaving scope.
+	/// - Author: Yoon-Ki Hong
+	#[inline]
+	pub fn protect()
+	{
+		let cid = 0;
+		SCHEDULER.with(|sched|
+		{
+			let cur_id = sched.current_thread_num[cid] as usize;
+			let task = &mut sched.thread_list[cur_id];
+			task.lock_cnt = task.lock_cnt.saturating_add(1);
+		});
+	}
+
+	/// Decrements the protection count (`lock_cnt`) of the currently running thread.
+	///
+	/// Prevents underflow below zero. When `lock_cnt` reaches zero, yields outside
+	/// the critical section so any pending [`Thread::remove`] call can proceed immediately.
+	///
+	/// # Notes
+	///
+	/// - Author: Yoon-Ki Hong
+	#[inline]
+	pub fn unprotect()
+	{
+		let cid = 0;
+		let is_unprotected = SCHEDULER.with(|sched|
+		{
+			let cur_id = sched.current_thread_num[cid] as usize;
+			let task = &mut sched.thread_list[cur_id];
+			if task.lock_cnt > 0
+			{
+				task.lock_cnt -= 1;
+			}
+			task.lock_cnt == 0
+		});
+
+		// Yield outside the critical section if protection has been fully released.
+		if is_unprotected
+		{
+			Self::r#yield();
+		}
+	}
+
+	/// Protects the currently running thread and returns a [`ProtectGuard`] RAII guard.
+	///
+	/// Increments `lock_cnt` immediately and automatically calls [`Thread::unprotect`]
+	/// when the returned guard is dropped at the end of its scope.
+	///
+	/// # Returns
+	///
+	/// A [`ProtectGuard`] tied to the current scope.
+	///
+	/// # Notes
+	///
+	/// - Author: Yoon-Ki Hong
+	#[inline]
+	pub fn protect_guard() -> ProtectGuard
+	{
+		Self::protect();
+		ProtectGuard
+		{
+			_not_send: core::marker::PhantomData,
+		}
 	}
 
 	/// Creates and schedules a new thread with default initial registers (`r8`-`r12` = 0).
@@ -631,13 +958,76 @@ impl Thread
 			Ok(Thread(slot_idx as ThreadId))
 		})
 	}
+
+	/// Removes this thread from the scheduler and frees its allocated stack memory.
+	///
+	/// Consumes the [`Thread`] handle so the removed thread cannot be used again
+	/// after removal. If the target thread currently holds a non-zero protection
+	/// count (`lock_cnt > 0`), yields outside the critical section until it drops to zero.
+	///
+	/// # Returns
+	///
+	/// `Ok(())` when the thread has been removed and its stack freed, or a
+	/// [`RemoveError`] if the thread is invalid or currently running.
+	///
+	/// # Notes
+	///
+	/// - Author: Yoon-Ki Hong
+	pub fn remove(self) -> Result<(), RemoveError>
+	{
+		loop
+		{
+			match SCHEDULER.with(|sched| sched.try_remove_thread(self.0))
+			{
+				RemoveAction::WaitAndYield =>
+				{
+					// Yield outside the critical section so the protected thread can finish.
+					Self::r#yield();
+				}
+				RemoveAction::Removed(stack_info) =>
+				{
+					// Deallocate the thread's heap-allocated stack buffer.
+					if let Some((ptr, size)) = stack_info
+					{
+						if let Ok(layout) = Layout::from_size_align(size, STACK_ALIGN)
+						{
+							unsafe { dealloc(ptr as *mut u8, layout) };
+						}
+					}
+					return Ok(());
+				}
+				RemoveAction::Error(err) => return Err(err),
+			}
+		}
+	}
 }
 
-/// Return stub invoked when a thread entry function returns normally.
-extern "C" fn terminate_thread()
+/// Return stub invoked via `LR` when a thread entry function returns normally.
+///
+/// Marks the current thread as terminated inside a critical section, defers stack
+/// deallocation until [`yss_switch_context`] runs on MSP, and yields to PendSV.
+/// Never returns to the caller.
+///
+/// # Notes
+///
+/// - Deferring `dealloc` to `yss_switch_context` guarantees that no other core can
+///   reallocate this thread's stack while this core is still transitioning into PendSV.
+/// - Author: Yoon-Ki Hong
+extern "C" fn terminate_thread() -> !
 {
-	// Placeholder until thread self-termination is implemented.
-	loop {}
+	let cid = 0;
+
+	// Remove the current thread from scheduling and register its stack for MSP-side deallocation.
+	SCHEDULER.with(|sched| sched.terminate_current_thread(cid));
+
+	// Trigger PendSV to switch to the next runnable thread.
+	Thread::r#yield();
+
+	// Unreachable once PendSV switches away from this terminated thread.
+	loop
+	{
+		cortex_m::asm::wfi();
+	}
 }
 
 /// Initializes the SysTick timer and PendSV exception priority for scheduling.
@@ -710,7 +1100,16 @@ extern "C" fn yss_switch_context(current_sp: usize) -> usize
 	let cid = 0;
 
 	// Perform context selection inside a critical section.
-	let next_sp = SCHEDULER.with(|sched| sched.switch_context(cid, current_sp));
+	let (next_sp, stack_to_free) = SCHEDULER.with(|sched| sched.switch_context(cid, current_sp));
+
+	// Safely free a terminated thread's stack now that this core is executing on MSP.
+	if let Some((ptr, size)) = stack_to_free
+	{
+		if let Ok(layout) = Layout::from_size_align(size, STACK_ALIGN)
+		{
+			unsafe { dealloc(ptr as *mut u8, layout) };
+		}
+	}
 
 	// Reset the SysTick counter so the resumed thread gets a full time-slice.
 	unsafe
