@@ -1,8 +1,13 @@
+// Copyright (c) 2026 Yoon-Ki Hong
+//
+// This file is subject to the terms and conditions of the MIT License.
+// See the file "LICENSE" in the main directory of this archive for more details.
+
 //! YSS (Yet another Simple System) real-time operating system kernel for ARM Cortex-M.
 //!
 //! This crate provides the MCU-independent core of the YSS RTOS, including
-//! dual-stack initialization (MSP/PSP separation) and preemptive thread scheduling
-//! using SysTick and PendSV exceptions.
+//! dual-stack initialization (MSP/PSP separation), dynamic heap allocation over
+//! remaining RAM, and preemptive thread scheduling using SysTick and PendSV exceptions.
 //!
 //! # Examples
 //!
@@ -10,12 +15,22 @@
 //! #![no_std]
 //! #![no_main]
 //!
+//! use core::ffi::c_void;
+//! use core::ptr;
 //! use cortex_m_rt::entry;
+//! use yss::Thread;
+//!
+//! extern "C" fn worker(_arg: *mut c_void)
+//! {
+//!     loop {}
+//! }
 //!
 //! #[entry]
 //! fn main() -> !
 //! {
 //!     yss::initialize();
+//!     let _t = Thread::add(worker, ptr::null_mut(), 512, false)
+//!         .expect("Failed to create thread");
 //!
 //!     loop {}
 //! }
@@ -27,6 +42,8 @@
 
 #![no_std]
 
+extern crate alloc;
+
 use core::arch::naked_asm;
 
 // Include build-time configuration constants (YSS_MAX_THREAD, YSS_PSP_SIZE, YSS_MSP_SIZE)
@@ -36,19 +53,27 @@ include!(concat!(env!("OUT_DIR"), "/config.rs"));
 /// Target-specific support modules (such as default MSP/panic handling).
 pub mod targets;
 
+/// Global dynamic heap allocator initialization.
+mod heap;
+
 /// Preemptive thread scheduler implementation (SysTick and PendSV handlers).
 mod schedule;
+
+/// Re-exported public scheduler handle and thread creation types.
+pub use schedule::{EntryFn, InitialRegs, Thread, ThreadError, ThreadId};
 
 unsafe extern "C"
 {
 	// Top-of-RAM stack symbol provided by cortex-m-rt's linker script (link.x).
-	static _stack_start: u32;
+	pub(crate) static _stack_start: u32;
 }
 
-/// Initializes the YSS kernel and starts the preemptive scheduler.
+/// Initializes the YSS kernel, global heap, and preemptive scheduler.
 ///
-/// Separates the Thread-mode stack (PSP) from the Handler-mode stack (MSP) and
-/// configures the SysTick timer and PendSV exception priority for context switching.
+/// Performs startup initialization in three steps:
+/// 1. Separates the Thread-mode stack (PSP) from the Handler-mode stack (MSP).
+/// 2. Initializes the global heap over all remaining RAM between `__sheap` and MSP.
+/// 3. Configures the SysTick timer and PendSV exception priority for context switching.
 ///
 /// # Examples
 ///
@@ -64,6 +89,9 @@ pub fn initialize()
 {
 	// Partition the initial stack into PSP (Thread mode) and MSP (Handler mode).
 	setup_stack();
+
+	// Initialize the global heap using the remaining RAM between __sheap and MSP.
+	heap::initialize();
 
 	// Configure SysTick and PendSV to enable periodic preemptive scheduling.
 	schedule::initialize();

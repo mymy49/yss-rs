@@ -10,3 +10,4 @@ path = "yss.rs"
 [dependencies]
 cortex-m = { version = "0.7", features = ["critical-section-single-core"] }
 cortex-m-rt = "0.7.7"
+embedded-alloc = "0.6"
