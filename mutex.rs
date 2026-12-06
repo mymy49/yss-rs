@@ -115,24 +115,37 @@ impl Mutex
 			Thread::r#yield();
 		}
 
+		// 3. Disable the associated peripheral IRQ only after acquiring ownership.
+		let irq = unsafe { ptr::read_volatile(self.irq_num.get()) };
+		if irq >= 0
+		{
+			crate::nvic::enable_irq(irq as u16, false);
+		}
+
 		ticket
 	}
 
 	/// Releases the mutex, advancing the service counter to wake the next waiter.
 	///
-	/// Decrements the current thread's protection count (`Thread::unprotect`) after
-	/// releasing ownership.
+	/// Re-enables any associated peripheral IRQ before handing over ownership,
+	/// then decrements the current thread's protection count (`Thread::unprotect`).
 	///
 	/// # Notes
 	///
 	/// - Author: Yoon-Ki Hong
 	pub fn unlock(&self)
 	{
-		// 1. Advance the ticket service counter atomically to hand over ownership.
+		// 1. Re-enable associated peripheral IRQ and advance service counter atomically.
 		cortex_m::interrupt::free(|_|
 		{
 			unsafe
 			{
+				let irq = ptr::read_volatile(self.irq_num.get());
+				if irq >= 0
+				{
+					crate::nvic::enable_irq(irq as u16, true);
+				}
+
 				let cur = ptr::read_volatile(self.current_num.get());
 				ptr::write_volatile(self.current_num.get(), cur.wrapping_add(1));
 			}
